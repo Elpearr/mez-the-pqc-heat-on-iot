@@ -28,11 +28,18 @@ ambientProbeId = "28-000000d1e62b"
 w1Dir = "/sys/bus/w1/devices"
 piName = socket.gethostname()
 
+def setValue(path, value):
+    subprocess.run(["sudo", "-n", "tee", path], input=value + "\n", text=True, stdout=subprocess.DEVNULL)
+    with open(path) as f:
+        return f.read().strip()
+
 def checkResolution(probeID):
     # check what resolution bit the probe is measuring in; 
     # 12 -> 0.0625C @ ~750ms, 11 -> 0.125C @ ~375ms, 10 -> 0.25C @ ~188ms
 
     path = f"{w1Dir}/{probeID}/resolution"
+
+    setValue(path, "10")
 
     try:
         with open(path) as probeResFile:
@@ -42,14 +49,17 @@ def checkResolution(probeID):
         sys.exit(f"Couldn't find the resolution file for {probeID}.")
 
     if probeRes != "10":
-        sys.exit(f"{probeID}'s resolution is not 10. Set it to 10 with: \"echo 10 | sudo tee /sys/bus/w1/devices/{probeID}/resolution\"")
+        sys.exit(f"Couldn't set to 10-bit, check the sudoers rule; {probeID}'s resolution is not 10. \n Try set it to 10 with: \"echo 10 | sudo tee /sys/bus/w1/devices/{probeID}/resolution\"")
 
 # now check probes:
 checkResolution(insideProbeId)
 checkResolution(ambientProbeId)
 
 # write to a .csv
-logDir = os.path.expanduser("~/yste/logs")
+if len(sys.argv) > 1:
+    logDir = sys.argv[1]
+else:
+    logDir = os.path.expanduser("~/yste/logs")
 os.makedirs(logDir, exist_ok=True)
 filename = os.path.join(logDir, f"log_{piName}_{time.strftime('%Y-%m-%d_%H-%M-%S')}.csv")
 

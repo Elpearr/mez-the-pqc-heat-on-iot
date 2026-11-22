@@ -29,6 +29,16 @@ seed = repeatNum
 
 # identifies runs
 runId = f"{board}_{condition}_r{repeatNum}"
+
+def othersRunning(name):
+    result = subprocess.run(["pgrep", "-f", name], capture_output=True, text=True)
+    pids = [int(p) for p in result.stdout.split()]
+    return [p for p in pids if p != os.getpid()]
+
+for name in ["pqcbench", "runScript.py", "loggingv2.py"]:
+    if othersRunning(name):
+        sys.exit(f"{name} is already running - stop it first with: pkill -f {name}")
+
 print(f"{time.strftime('%H:%M:%S')} starting {runId}", flush=True)
 
 def setValue(path, value):
