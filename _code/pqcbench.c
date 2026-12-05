@@ -12,8 +12,20 @@
  *     KEM: op1 = keygen,  op2 = encaps, op3 = decaps
  *     SIG: op1 = keygen,  op2 = sign,   op3 = verify
  *
+ *   IDLE GAPS (added 4 Dec 2026, optional)
+ *   After every <gapEvery> cycles, the benchmark core sits idle for <gapS>
+ *   seconds. Anything else running (the stress-ng background load on cores
+ *   0-2) keeps going. The power meter reading during a gap is the board's
+ *   power WITHOUT pqcbench, at the same temperature and clock as the blocks
+ *   either side of it. So:
+ *     pqcbench's own power  ~=  power during blocks  -  power during gaps
+ *   which is what makes energy per operation meaningful when other cores
+ *   are loaded. Gaps are written to the blocks file as alg = IDLE with
+ *   0 iterations, so they sit on the same timeline as the real blocks.
+ *   With gapS = 0 (the default) the harness behaves exactly as before.
+ *
  * OUTPUT (two files, prefix given on the command line)
- *   <prefix>_blocks.csv  one row per block:
+ *   <prefix>_blocks.csv  one row per block (or idle gap):
  *     blockId, alg, startMonoNs, endMonoNs, startWallNs, iterations, failures
  *   <prefix>_ops.csv     one row per iteration:
  *     blockId, tOffUs, op1Ns, op2Ns, op3Ns
@@ -24,12 +36,18 @@
  *   reads on Linux, so it lines up with the logger's monoTimeS column.
  *
  * USAGE
- *   pqcbench <outPrefix> <durationS> <blockS> <seed> [kemName] [dsaName] [slhName]
- *   e.g. taskset -c 3 ./pqcbench logs/run01 1800 5 42
+ *   pqcbench <outPrefix> <durationS> <blockS> <seed>
+ *            [kemName] [dsaName] [slhName] [gapS] [gapEvery]
+ *   e.g. taskset -c 3 ./pqcbench logs/run01 2400 5 42
+ *   e.g. with gaps (10 s idle every 12 cycles = every ~3 min):
+ *        taskset -c 3 ./pqcbench logs/run01 2400 5 42 \
+ *            ML-KEM-768 ML-DSA-65 SLH_DSA_PURE_SHAKE_128F 10 12
+ *   (to set the gap arguments, the three names must be given first)
  *
  * BUILD (on the Pi, liboqs built in ~/liboqs/build)
  *   gcc -O2 -Wall -o pqcbench pqcbench.c \
- *       -I ~/liboqs/build/include -L ~/liboqs/build/lib -loqs -lcrypto -lpthread
+ *       -I ~/liboqs/build/include -L ~/liboqs/build/lib \
+ *       -Wl,-rpath,$HOME/liboqs/build/lib -loqs -lcrypto -lpthread
  *
  * Written by Claude (Anthropic) as a tool for Callum's project; declared in
  * the report. Every timing decision is explained in the comments.
@@ -41,6 +59,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <signal.h>
+#include <errno.h>
 #include <time.h>
 #include <unistd.h>
 #include <oqs/oqs.h>
@@ -68,6 +87,24 @@ static uint64_t nowNs(clockid_t clk) {
  * flushed files (same idea as the finally: block in loggingv1.py). */
 static volatile sig_atomic_t stopRequested = 0;
 static void onSignal(int sig) { (void)sig; stopRequested = 1; }
+
+/* ---------- idle gap ---------- */
+
+/* Sleep until an absolute CLOCK_MONOTONIC time. Sleeping to an absolute
+ * target (not "sleep 10 s") means an interruption can't make the gap
+ * longer or shorter: we just go back to sleep until the same target.
+ * A Ctrl+C / SIGTERM ends the gap early so a stop is never delayed 10 s.
+ * While asleep the core does no work, so the kernel idles it. */
+static void sleepUntilNs(uint64_t targetNs) {
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(targetNs / 1000000000ULL);
+    ts.tv_nsec = (long)(targetNs % 1000000000ULL);
+    while (!stopRequested) {
+        int r = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+        if (r == 0) break;          /* reached the target */
+        if (r != EINTR) break;      /* unexpected error: don't hang */
+    }
+}
 
 /* ---------- one algorithm under test ---------- */
 
@@ -161,7 +198,7 @@ static int runIteration(Alg *a, uint32_t t[3]) {
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "usage: %s <outPrefix> <durationS> <blockS> <seed> "
-                        "[kemName] [dsaName] [slhName]\n", argv[0]);
+                        "[kemName] [dsaName] [slhName] [gapS] [gapEvery]\n", argv[0]);
         return 2;
     }
     const char *prefix  = argv[1];
@@ -171,9 +208,15 @@ int main(int argc, char **argv) {
     const char *kemName = argc > 5 ? argv[5] : "ML-KEM-768";
     const char *dsaName = argc > 6 ? argv[6] : "ML-DSA-65";
     const char *slhName = argc > 7 ? argv[7] : "SLH_DSA_PURE_SHAKE_128F";
+    double gapS         = argc > 8 ? atof(argv[8]) : 0.0;   /* 0 = no gaps */
+    long gapEvery       = argc > 9 ? strtol(argv[9], NULL, 10) : 12;
 
     if (durationS <= 0 || blockS <= 0) {
         fprintf(stderr, "durationS and blockS must be > 0\n");
+        return 2;
+    }
+    if (gapS < 0 || (gapS > 0 && gapEvery < 1)) {
+        fprintf(stderr, "gapS must be >= 0 and gapEvery >= 1\n");
         return 2;
     }
 
@@ -211,14 +254,19 @@ int main(int argc, char **argv) {
     srand(seed);   /* seed is logged by the run script, so the order is repeatable */
 
     /* Print the setup so the run log records exactly what ran */
-    printf("liboqs %s | %s, %s, %s | duration %.0f s, block %.1f s, seed %u\n",
+    printf("liboqs %s | %s, %s, %s | duration %.0f s, block %.1f s, seed %u",
            OQS_version(), kemName, dsaName, slhName, durationS, blockS, seed);
+    if (gapS > 0) printf(" | idle gap %.1f s every %ld cycles", gapS, gapEvery);
+    printf("\n");
     fflush(stdout);
 
     uint64_t runStart = nowNs(CLOCK_MONOTONIC);
     uint64_t runEnd   = runStart + (uint64_t)(durationS * 1e9);
     uint64_t blockNs  = (uint64_t)(blockS * 1e9);
+    uint64_t gapNs    = (uint64_t)(gapS * 1e9);
     long blockId = 0;
+    long cycles = 0;
+    long gaps = 0;
     int order[3] = {0, 1, 2};
     long totalFailures = 0;
 
@@ -275,11 +323,29 @@ int main(int argc, char **argv) {
             }
             blockId++;
         }
+        cycles++;
+
+        /* ---- optional idle gap after every gapEvery cycles ----
+         * Skipped if the run is already over, so a run never ends on a gap
+         * (that would just be idle time with no blocks after it). */
+        if (gapNs > 0 && cycles % gapEvery == 0 && !stopRequested &&
+            nowNs(CLOCK_MONOTONIC) < runEnd) {
+            uint64_t wallStart = nowNs(CLOCK_REALTIME);
+            uint64_t gStart = nowNs(CLOCK_MONOTONIC);
+            sleepUntilNs(gStart + gapNs);
+            uint64_t gStop = nowNs(CLOCK_MONOTONIC);
+            fprintf(fb, "%ld,IDLE,%llu,%llu,%llu,0,0\n", blockId,
+                    (unsigned long long)gStart, (unsigned long long)gStop,
+                    (unsigned long long)wallStart);
+            fflush(fb); fsync(fileno(fb));
+            blockId++;
+            gaps++;
+        }
     }
 
     /* Quick sanity summary (means only - real analysis uses medians from
      * the raw CSV). Compare these against speed_kem / speed_sig. */
-    printf("stopped after %ld blocks, %.1f s%s\n", blockId,
+    printf("stopped after %ld blocks (%ld idle gaps), %.1f s%s\n", blockId, gaps,
            (nowNs(CLOCK_MONOTONIC) - runStart) / 1e9,
            stopRequested ? " (signal)" : "");
     for (int i = 0; i < 3; i++) {
