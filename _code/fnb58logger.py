@@ -7,6 +7,7 @@
 # Written with Claude: the protocol parts (command bytes, sendCommand, startStream,
 #   decodePacket, drainMeter) and code suggestions for the per-sample rows, flush/fsync,
 #   silent-meter and disconnect handling, which I (Callum) adapted and debugged.
+#   Claude also wrote the automatic reconnect (findMeterPath, reconnectMeter, 23 Nov 2026).
 # Written by me (Callum): CSV setup, counters, summary, and testing against real data.
 
 import hid
@@ -32,6 +33,14 @@ startCmd2 = bytes([0xaa, 0x82]) + bytes(61) + bytes([0x96])
 keepAliveCmd = bytes([0xaa, 0x83]) + bytes(61) + bytes([0x9e])
  
  
+def findMeterPath():
+    # like findMeter, but returns None instead of quitting, for use when reconnecting
+    devices = hid.enumerate(vendorId, productId)
+    if not devices:
+        return None
+    return devices[0]["path"]
+
+
 def findMeter():
     devices = hid.enumerate(vendorId, productId)
     if not devices:
@@ -75,6 +84,29 @@ def drainMeter(meter):
     while time.monotonic() < stopAt and meter.read(64, 1000):
         pass
 
+def reconnectMeter(oldMeter):
+    # the code version of unplugging and replugging the meter:
+    # close it, find it again, reopen it, and restart the data stream.
+    # keeps trying every 5 s until it works (Ctrl+C still stops the logger)
+    try:
+        oldMeter.close()
+    except OSError:
+        pass
+    while True:
+        path = findMeterPath()
+        if path is not None:
+            try:
+                newMeter = hid.device()
+                newMeter.open_path(path)
+                startStream(newMeter)
+                print(f"{time.strftime('%H:%M:%S')} Reconnected to meter")
+                return newMeter
+            except OSError as error:
+                print(f"{time.strftime('%H:%M:%S')} Reconnect failed: {error}")
+        else:
+            print(f"{time.strftime('%H:%M:%S')} Meter not found, retrying in 5 s")
+        time.sleep(5)
+
 scriptDir = os.path.dirname(os.path.abspath(__file__))
 logDir = os.path.join(scriptDir, "..", "_data", "_FNB58")
 
@@ -97,17 +129,41 @@ rowCount = 0
 silentCount = 0
 nextFlush = time.perf_counter() + 1
 skippedPackets = 0
+consecutiveSilent = 0   # silent 5 s timeouts in a row
+reconnects = 0
  
 try:
     while True:
-        data = meter.read(64, 5000)   # wait up to 5 s for a packet
+        try:
+            data = meter.read(64, 5000)   # wait up to 5 s for a packet
+        except OSError as error:
+            # meter dropped off USB: reconnect instead of stopping
+            print(f"{time.strftime('%H:%M:%S')} Meter disconnected: {error}")
+            meter = reconnectMeter(meter)
+            reconnects += 1
+            consecutiveSilent = 0
+            nextKeepAlive = time.monotonic() + keepAliveEvery
+            continue
         arrivalWall = time.time()
         arrivalMono = time.perf_counter()
  
         if not data:
             silentCount += 1
+            consecutiveSilent += 1
             print(f"{time.strftime('%H:%M:%S')} No data from meter for 5 s")
+            if consecutiveSilent >= 3:
+                # 15 s of nothing: reopen the meter completely
+                meter = reconnectMeter(meter)
+                reconnects += 1
+                consecutiveSilent = 0
+            else:
+                # first try: just ask it to start streaming again
+                try:
+                    startStream(meter)
+                except OSError:
+                    pass
         else:
+            consecutiveSilent = 0
             samples = decodePacket(data)
             if samples is None:
                 skippedPackets += 1
@@ -148,4 +204,4 @@ finally:
     meter.close()
 
     print(f"stopped, .csv saved to {filename}")
-    print(f"Packet count: {packetCount}, Skipped packets: {skippedPackets}, Rows written: {rowCount}, Data missed for 5s: {silentCount}")
+    print(f"Packet count: {packetCount}, Skipped packets: {skippedPackets}, Rows written: {rowCount}, Data missed for 5s: {silentCount}, Reconnects: {reconnects}")
