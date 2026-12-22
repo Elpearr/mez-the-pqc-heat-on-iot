@@ -132,12 +132,13 @@ for probeId in ["28-000000dae6eb", "28-000000d1e62b"]:
 loadCmd = ["taskset", "-c", "0-2", "stress-ng", "--cpu", "3",
            "--cpu-method", "int64", "--timeout", f"{int(duration) + 300}s"]
 
-benchCmd = ["taskset", "-c", "3", "./pqcbench", "", duration, blockS, seed] + algNames + [gapS, gapEvery]
+
 
 # directory for where the logger should save its output
 runDir = os.path.expanduser(f"~/yste/logs/{runId}")
 os.makedirs(runDir)
-benchCmd[3] = f"{runDir}/bench"
+
+benchCmd = ["taskset", "-c", "3", "./pqcbench", f"{runDir}/bench", duration, blockS, seed] + algNames + [gapS, gapEvery]
 
 # meta.txt: everything needed to know later exactly how this run was set up
 stressVersion = subprocess.run(["stress-ng", "--version"], capture_output=True, text=True).stdout.strip()
